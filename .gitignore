@@ -1,0 +1,7 @@
+node_modules/
+.orca/
+state/
+assets/qr-live-*.png
+*.log
+*.tmp-*
+.DS_Store

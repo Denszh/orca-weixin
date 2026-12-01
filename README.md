@@ -1,0 +1,115 @@
+# WeChat ClawBot for Orca (`orca-weixin`)
+
+> 直接在 [Orca](https://orca.stably.ai) 右侧栏图形化连接 **微信 ClawBot（官方腾讯 iLink 协议 `ilinkai.weixin.qq.com`）** 到本机所有 Orca Bot —— 无需云端中转服务器，无需配置 OpenClaw 模型，零第三方运行时依赖，纯本地直连。
+
+[中文文档](#中文指南) | [English Documentation](#english-guide)
+
+---
+
+## 中文指南
+
+### ✨ 核心特性
+
+- **图形化扫码绑定**：在 Orca 右侧栏打开 **WeChat ClawBot** 面板，一键生成内联二维码（纯本地生成 PNG/SVG/字符码，零外部图片请求泄漏），实时显示扫码状态（`等待微信扫码` → `已扫码，请在手机点确认` → `已连接`），原生支持微信 `need_verifycode` 配对数字验证码与 IDC 节点自动切换（`scaned_but_redirect`）。
+- **双路由模式自由切换**：
+  1. **统一入口模式（Unified Entry Bot）**：所有微信消息统一汇总到所选入口 Bot（如 `WeChat-Bot` / `ClawBot`）的主窗口，在微信中发 `@codex` / `@grok` / `@antigravity` 时由入口 Bot 转发并展示回答卡片，100% 微信对话尽收一窗。
+  2. **直达各 Bot 子会话模式（Direct Multi-Bot Sub-chats）**：直接把消息投递到各目标 Bot 的「微信 ClawBot」专属子会话，由后台桥接器自动回传结果。
+- **微信内置路由指令**：
+  - `/agents` 或 `/bots`：列出本机已安装的 Orca Bot 及当前默认回答 Bot
+  - `/use <bot>` 或 `/agent <bot>`：切换默认回答 Bot（如 `/use codex`、`/use grok`）
+  - `@<bot> <内容>`：单条消息临时指定某个 Bot 回答（支持别名如 `@ag`、`@gpt`、`@clawbot`）
+- **完整官方 iLink 协议能力**：
+  - 无损 uint64 JSON 解析（精确保留 `message_id` / `msg_id` / `svr_id`，避免 JS 浮点数精度丢失）
+  - 35s 长轮询 `getupdates`、`get_updates_buf` 断点续传、`-14` 登录过期自动提醒
+  - 自动「正在输入中」状态保持与回复后取消（`getconfig` + `sendtyping`）
+  - 长文本智能分段发送、引用消息（`ref_msg`）与语音转文字（`voice_item.text`）提取
+  - AES-128-ECB CDN 加密媒体双向传输（图片、视频、文件附件）
+- **独立 CLI 助手 + Agent Skill**：内置零依赖 `bin/orca-weixin.mjs` 与 `skills/orca-weixin/SKILL.md`，Orca Bot 可随时向主人微信推送图片、PDF、压缩包或进度消息。
+- **隐私与安全模型**：
+  - 本地直连腾讯官方 `https://ilinkai.weixin.qq.com`，**零第三方中转服务器**
+  - 严格锁定 `allowFrom` 为扫码绑定时的微信主人 `ilink_user_id`，自动拒收其他陌生账号消息
+  - 本地凭据目录 `~/.orca-weixin/` 强制 `0700` 权限，凭据文件强制 `0600` 权限
+
+### 📦 一行命令安装
+
+```bash
+orca plugin install https://github.com/Lukechu88/orca-weixin --approve
+```
+
+> **关于 Plugin ID 说明**：Orca 保留了 `orca-` 前缀用于官方目录，因此本插件在 GitHub 仓库 `Lukechu88/orca-weixin` 中使用 `"id": "weixin-clawbot"`，安装后的插件标识为 **`lukechu88.weixin-clawbot`**，显示名称为 **WeChat ClawBot**。
+
+### 🚀 快速开始
+
+1. 在 Orca 右侧活动栏点击 **WeChat ClawBot** 图标打开面板（或通过命令面板执行 `WeChat ClawBot: Show Bridge Status`）。
+2. 点击 **「生成微信扫码二维码」**，用手机微信扫码并在手机上点击确认。
+   - 若微信提示配对数字，直接在面板出现的验证码输入框中输入数字并提交即可。
+3. 绑定成功后会自动启动本地监听；你可以随时在面板顶部一键 **停止 / 启动 / 重启** 或 **退出绑定**。
+4. 在 **Bot 路由配置** 卡片中选择路由模式（统一入口 / 直达子会话）以及你的入口 Bot、默认回答 Bot。
+5. 打开手机微信直接发消息，或试试 `/agents`、`/use codex`、`@grok 帮我总结今天的新闻`！
+
+### 📎 让 Orca Bot 主动向微信发送图片/文件
+
+插件内置了独立的零依赖命令行工具 `bin/orca-weixin.mjs`（与面板共享 `~/.orca-weixin/` 凭据）：
+
+```bash
+# 发送文本文件 + 图片/PDF 附件
+node <pluginDir>/bin/orca-weixin.mjs send --text-file /tmp/reply.txt --file /path/to/chart.png --file /path/to/report.pdf
+
+# 查看当前绑定状态
+node <pluginDir>/bin/orca-weixin.mjs status
+```
+
+配套的 Agent 技能文档位于 [`skills/orca-weixin/SKILL.md`](skills/orca-weixin/SKILL.md)。
+
+---
+
+## English Guide
+
+### ✨ Features
+
+- **Native Orca Sidebar GUI (`worker-panel`)**: Built with Orca's native TSX Components panel (supports both light & dark themes automatically) + an out-of-process TypeScript worker with **zero npm runtime dependencies**.
+- **Inline Local QR Login**: Generates scannable QR codes locally (pure TypeScript ISO/IEC 18004 encoder producing PNG, SVG, and Unicode fallback — zero external image leaks), displays live scan progress (`Waiting` → `Scanned` → `Connected`), handles IDC redirects (`scaned_but_redirect`), and prompts inline for `need_verifycode` pairing digits.
+- **Two Flexible Bot Routing Modes**:
+  1. **Unified Entry Bot**: Funnels 100% of WeChat traffic into one chosen Entry Bot's Home Chat (e.g. `WeChat-Bot` / `ClawBot`) and forwards `@codex` / `@grok` / `@antigravity` from there so every WeChat conversation stays visible in one place.
+  2. **Direct Multi-Bot Sub-chats**: Routes messages directly to each target bot's dedicated `"微信 ClawBot"` sub-chat.
+- **Built-in WeChat Chat Commands**:
+  - `/agents` or `/bots` — list local Orca bots and current default
+  - `/use <bot>` or `/agent <bot>` — switch the default reply bot
+  - `@<bot> <message>` — one-shot routing to a specific bot
+- **Full Official Tencent iLink Protocol**:
+  - Lossless uint64 JSON parsing (`message_id`, `msg_id`, `svr_id`)
+  - 35s long-poll `getupdates` with persisted `get_updates_buf` and `-14` stale-token detection
+  - Typing indicator keep-alive (`getconfig` + `sendtyping` `TYPING` / `CANCEL`)
+  - Automatic chunking for long replies, quoted message (`ref_msg`) & voice STT (`voice_item.text`) extraction
+  - AES-128-ECB CDN upload & download for images, videos, and files
+- **Security First**:
+  - Connects directly from your machine to `https://ilinkai.weixin.qq.com` — **no cloud relay, no third-party proxy**
+  - Strictly locks `allowFrom` to the `ilink_user_id` that scanned the QR code
+  - Stores credentials locally under `~/.orca-weixin/` with `0700` directory and `0600` file permissions
+
+### 📦 Install
+
+```bash
+orca plugin install https://github.com/Lukechu88/orca-weixin --approve
+```
+
+> **Plugin Identity Note**: Orca reserves plugin IDs starting with `orca-` for its official catalog. This repository (`Lukechu88/orca-weixin`) therefore uses `"id": "weixin-clawbot"` in `orca-plugin.json`, installing cleanly as **`lukechu88.weixin-clawbot`** (`WeChat ClawBot`).
+
+### 🚀 Quick Start
+
+1. Open the **WeChat ClawBot** panel in Orca's right sidebar.
+2. Click **Generate QR Code (生成微信扫码二维码)** and scan it with WeChat on your phone (enter pairing digits inline if prompted).
+3. Pick your routing mode (**Unified Entry Bot** or **Direct Sub-chats**) and select your Entry / Default bots.
+4. Message your ClawBot from WeChat — use `@codex`, `@grok`, `/use <bot>`, or `/agents` anytime!
+
+### 🛠️ Development & Verification
+
+```bash
+orca plugin validate .
+orca plugin test .
+orca plugin check .
+```
+
+### 📄 License
+
+MIT © [Lukechu88](https://github.com/Lukechu88)
