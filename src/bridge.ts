@@ -45,6 +45,8 @@ const DEFAULT_ASSETS_DIR = path.join(PLUGIN_ROOT, 'assets')
 const DEFAULT_CLI_PATH = path.join(PLUGIN_ROOT, 'bin', 'orca-weixin.mjs')
 
 const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
+const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
+const BRIDGE_TERMINAL_COMMAND = 'while :; do sleep 3600; done'
 
 function resolveOrcaBin(): string {
   if (process.env.ORCA_CLI_COMMAND?.trim()) {
@@ -95,12 +97,95 @@ function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): stri
     ...process.env,
     PATH: `${extraPaths.join(':')}:${process.env.PATH || ''}`
   }
-  return execFileSync(resolveOrcaBin(), args, {
-    encoding: 'utf-8',
-    env,
-    timeout: opts.timeoutMs ?? 15_000,
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
+  try {
+    return execFileSync(resolveOrcaBin(), args, {
+      encoding: 'utf-8',
+      env,
+      timeout: opts.timeoutMs ?? 15_000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+  } catch (err) {
+    throw toOrcaCliError(err, args)
+  }
+}
+
+function toText(v: unknown): string {
+  if (typeof v === 'string') return v
+  if (v && typeof v === 'object' && 'toString' in v) return String(v)
+  return ''
+}
+
+/**
+ * `execFileSync` throws a bare `Command failed: <argv>` error and keeps the real
+ * diagnosis in `stderr`, which the bridge used to drop on the floor. Wrap it so the
+ * full CLI output (argv, exit status, stderr) survives and can be logged / reported.
+ */
+function toOrcaCliError(err: unknown, args: string[]): Error {
+  const e = err as {
+    status?: number | null
+    signal?: string | null
+    stdout?: unknown
+    stderr?: unknown
+    message?: string
+    code?: string
+  }
+  const stderrText = toText(e?.stderr).trim()
+  const stdoutText = toText(e?.stdout).trim()
+  const detail = stderrText || stdoutText || e?.message || String(err)
+  const reason = detail.split('\n').map((l) => l.trim()).find(Boolean) ?? detail
+  const wrapped = new Error(`orca ${args.slice(0, 3).join(' ')} 失败: ${reason}`) as Error & {
+    orcaArgv?: string[]
+    orcaStderr?: string
+    orcaStdout?: string
+    orcaStatus?: number | null
+    orcaSignal?: string | null
+    orcaCode?: string
+  }
+  wrapped.orcaArgv = [resolveOrcaBin(), ...args]
+  wrapped.orcaStderr = stderrText
+  wrapped.orcaStdout = stdoutText
+  wrapped.orcaStatus = e?.status ?? null
+  wrapped.orcaSignal = e?.signal ?? null
+  wrapped.orcaCode = e?.code
+  return wrapped
+}
+
+/** Turn a failed `orca` CLI call into a sentence a WeChat user can act on. */
+export function describeOrcaFailure(err: unknown, ctx: { bot?: string } = {}): string {
+  const e = err as { orcaStderr?: string; message?: string }
+  const text = `${e?.orcaStderr || ''}\n${e?.message || String(err)}`
+  const bot = ctx.bot ? `“${ctx.bot}”` : '目标 Bot'
+  if (/terminal_not_found|no live pane|durable Run\/Dispatch mailbox/i.test(text)) {
+    return `Bot ${bot} 当前没有可用会话（Home Chat 还没打开）。先在 Orca 里点开它、让它的窗口跑起来，再发一次。`
+  }
+  if (/no_active_sender_terminal|could not determine the calling terminal/i.test(text)) {
+    return '插件进程拿不到 Orca 终端身份（no_active_sender_terminal）：需要一个长期在线的 Orca 终端做发送方。请在 Orca 里开一个终端（标题含 wechat/bridge 可自动识别），并把它的 handle 填到 ~/.orca-weixin/config.json 的 terminalHandle。'
+  }
+  if (/no bot named|bot_not_found|unknown bot|bot not found/i.test(text)) {
+    return `本机 Orca 里没有名为 ${bot} 的 Bot。请先在 Orca 里建一个，或把插件设置里的入口 Bot 改成已存在的名字。`
+  }
+  if (/ENOENT/i.test(text)) {
+    return '找不到 orca 命令行（Orca 可能没装在这个路径，或版本过旧）。'
+  }
+  if (/ECONNREFUSED|ETIMEDOUT|socket hang up|EPIPE/i.test(text)) {
+    return '连不上 Orca 主进程，确认 Orca 正在运行、没被挂起或重启中。'
+  }
+  const firstLine = text.split('\n').map((l) => l.trim()).find((l) => l && !/^Error: Command failed/.test(l))
+  return (firstLine || '未知错误').slice(0, 200)
+}
+
+export interface OrcaTerminalInfo {
+  handle: string
+  title: string
+  connected: boolean
+}
+
+export type SenderHandleSource = 'env' | 'config' | 'auto' | 'none'
+
+export interface SenderHandleResolution {
+  handle: string | null
+  source: SenderHandleSource
+  terminals: OrcaTerminalInfo[]
 }
 
 function emptyQrState(): QrViewState {
@@ -155,6 +240,9 @@ export class WeixinBridgeService {
   private lastError: string | null = null
   private daemonAbort: AbortController | null = null
   private pendingReqs = new Map<string, PendingReqMeta>()
+  private terminals: OrcaTerminalInfo[] = []
+  private terminalsAt = 0
+  private lastSenderCreateAt = 0
   private typingTimers = new Map<string, ReturnType<typeof setInterval>>()
 
   constructor(opts: WeixinBridgeOptions = {}) {
@@ -170,6 +258,46 @@ export class WeixinBridgeService {
 
   private log(msg: string): void {
     this.onLog?.(`[weixin] ${msg}`)
+  }
+
+  /** Append the full failure (argv + stdout + stderr) to <state>/errors.log; returns the path. */
+  private writeErrorLog(kind: string, err: unknown, extra: Record<string, unknown> = {}): string {
+    const e = err as {
+      orcaArgv?: string[]
+      orcaStderr?: string
+      orcaStdout?: string
+      orcaStatus?: number | null
+      orcaCode?: string
+      message?: string
+      stack?: string
+    }
+    const file = this.store.filePath('errors.log')
+    const block = [
+      `=== ${new Date().toISOString()} [${kind}]`,
+      JSON.stringify(extra),
+      e?.orcaArgv ? `argv: ${e.orcaArgv.join(' ')}` : '',
+      e?.orcaStatus != null ? `exit: ${e.orcaStatus}${e?.orcaCode ? ` (${e.orcaCode})` : ''}` : '',
+      e?.orcaStderr ? `stderr: ${e.orcaStderr}` : '',
+      e?.orcaStdout ? `stdout: ${e.orcaStdout.slice(0, 4000)}` : '',
+      `message: ${e?.message || String(err)}`,
+      e?.stack && !e?.orcaStderr ? e.stack : '',
+      ''
+    ]
+      .filter(Boolean)
+      .join('\n')
+    try {
+      this.store.ensureDirs()
+      try {
+        if (fs.statSync(file).size > 512 * 1024) {
+          const tail = fs.readFileSync(file, 'utf-8').slice(-200 * 1024)
+          fs.writeFileSync(file, tail, { encoding: 'utf-8', mode: 0o600 })
+        }
+      } catch {}
+      fs.appendFileSync(file, `${block}\n`, { encoding: 'utf-8', mode: 0o600 })
+    } catch (logErr) {
+      this.log(`write error log failed: ${String(logErr)}`)
+    }
+    return file
   }
 
   private emit(): WeixinSnapshot {
@@ -208,9 +336,114 @@ export class WeixinBridgeService {
           }))
       }
     } catch (err) {
-      this.log(`refreshBots skipped: ${String(err)}`)
+      this.writeErrorLog('refreshBots', err)
+      this.log(`refreshBots skipped: ${describeOrcaFailure(err)}`)
     }
     return this.bots
+  }
+
+  /** Live Orca terminals, cached briefly: orchestration needs one as the sender. */
+  listTerminals(force = false): OrcaTerminalInfo[] {
+    if (!force && Date.now() - this.terminalsAt < 5_000) return this.terminals
+    try {
+      const raw = this.runOrca(['terminal', 'list', '--json'], { timeoutMs: 8_000 })
+      const parsed = JSON.parse(raw) as {
+        result?: { terminals?: Record<string, unknown>[] }
+        terminals?: Record<string, unknown>[]
+      }
+      const list = parsed?.result?.terminals ?? parsed?.terminals ?? []
+      if (Array.isArray(list)) {
+        this.terminals = list
+          .map((t) => ({
+            handle: String(t.handle ?? ''),
+            title: String(t.title ?? ''),
+            connected: t.connected !== false
+          }))
+          .filter((t) => t.handle.startsWith('term_'))
+        this.terminalsAt = Date.now()
+      }
+    } catch (err) {
+      this.writeErrorLog('terminalList', err)
+      this.log(`terminal list skipped: ${describeOrcaFailure(err)}`)
+    }
+    return this.terminals
+  }
+
+  /**
+   * Orchestration refuses a command with no calling terminal (`no_active_sender_terminal`).
+   * A plugin worker has no ORCA_TERMINAL_HANDLE, so resolve one explicitly: env → configured
+   * handle → a terminal titled like a bridge (wechat/weixin/claw/bridge).
+   */
+  resolveSenderHandle(force = false): SenderHandleResolution {
+    const envHandle = process.env.ORCA_TERMINAL_HANDLE?.trim()
+    if (envHandle) return { handle: envHandle, source: 'env', terminals: [] }
+    const configured = this.store.getConfig().terminalHandle?.trim()
+    const terminals = this.listTerminals(force)
+    if (configured) {
+      const live = terminals.find((t) => t.handle === configured)
+      if (live || terminals.length === 0) return { handle: configured, source: 'config', terminals }
+    }
+    const byTitle = terminals.find((t) => t.connected && /wechat|weixin|claw|bridge/i.test(t.title))
+    if (byTitle) return { handle: byTitle.handle, source: 'auto', terminals }
+    return { handle: null, source: 'none', terminals }
+  }
+
+  private requireSenderHandle(): string {
+    const first = this.resolveSenderHandle()
+    if (first.handle) return first.handle
+    // Nothing live: recreate the dedicated bridge terminal this plugin owns.
+    const created = this.ensureSenderTerminal(first.terminals)
+    if (created) return created
+    const terminals = first.terminals
+    const known = terminals.length
+      ? `\n当前在线终端：\n${terminals.map((t) => `- ${t.handle}  ${t.title || '(未命名)'}`).join('\n')}`
+      : ''
+    throw new Error(
+      '插件进程拿不到 Orca 终端身份（no_active_sender_terminal）。' +
+        '请把它的 handle 填到 ~/.orca-weixin/config.json 的 terminalHandle。' +
+        known
+    )
+  }
+
+  /**
+   * Orchestration needs a live sender terminal. A plugin worker has none, so keep one
+   * dedicated always-on terminal («WeChat Bridge») alive and remember its handle.
+   * Rate-limited so a broken Orca does not spawn a tab per incoming WeChat message.
+   */
+  private ensureSenderTerminal(known?: OrcaTerminalInfo[]): string | null {
+    const now = Date.now()
+    if (now - this.lastSenderCreateAt < 60_000) return null
+    this.lastSenderCreateAt = now
+    try {
+      const raw = this.runOrca(
+        [
+          'terminal',
+          'create',
+          '--title',
+          BRIDGE_TERMINAL_TITLE,
+          '--command',
+          BRIDGE_TERMINAL_COMMAND,
+          '--keep-open',
+          '--json'
+        ],
+        { timeoutMs: 20_000 }
+      )
+      const parsed = JSON.parse(raw) as { result?: { terminal?: { handle?: string } } }
+      const handle = String(parsed?.result?.terminal?.handle ?? '')
+      if (handle.startsWith('term_')) {
+        this.store.saveConfig({ terminalHandle: handle })
+        this.terminals = []
+        this.terminalsAt = 0
+        this.log(`created bridge terminal ${handle} as the orchestration sender`)
+        return handle
+      }
+    } catch (err) {
+      this.writeErrorLog('createSenderTerminal', err, {
+        knownTerminals: (known ?? []).map((t) => t.handle)
+      })
+      this.log(`create bridge terminal failed: ${describeOrcaFailure(err)}`)
+    }
+    return null
   }
 
   getSnapshot(): WeixinSnapshot {
@@ -733,11 +966,9 @@ export class WeixinBridgeService {
   }): { isDirectEntry: boolean; requestId: string | null } {
     const { targetBot, entryBot, bodyFilePath, subject, routingMode } = opts
     const cfg = this.store.getConfig()
-    const fromArgs = process.env.ORCA_TERMINAL_HANDLE
+    const fromArgs = process.env.ORCA_TERMINAL_HANDLE?.trim()
       ? []
-      : cfg.terminalHandle
-        ? ['--from', cfg.terminalHandle]
-        : []
+      : ['--from', this.requireSenderHandle()]
 
     let args: string[]
     let isDirectEntry: boolean
@@ -980,6 +1211,26 @@ export class WeixinBridgeService {
           }
 
           const targetBot = routeInfo.botName || entryBot
+          if (this.bots.length === 0) {
+            const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
+            await sendText({
+              baseUrl,
+              token,
+              to: fromUserId,
+              text: `⚠️ ${reason}`,
+              contextToken: msg.context_token,
+              fetchFn: this.fetchFn
+            })
+            this.store.appendActivity({
+              timestamp: Date.now(),
+              direction: 'inbound',
+              botName: entryBot,
+              snippet: reason.slice(0, 160),
+              status: 'error'
+            })
+            this.emit()
+            continue
+          }
           const effectiveText = routeInfo.cleanText
           if (!effectiveText && downloaded.length === 0) {
             await sendText({
@@ -1079,7 +1330,7 @@ export class WeixinBridgeService {
                 ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
                 : '微信附件消息'
             })
-            if (isDirectEntry && requestId) {
+            if (requestId) {
               this.pendingReqs.set(requestId, {
                 botName: targetBot,
                 explicit: routeInfo.explicit,
@@ -1096,13 +1347,20 @@ export class WeixinBridgeService {
             })
             this.emit()
           } catch (err) {
-            this.log(`Dispatch to Orca failed: ${String(err)}`)
+            const reason = describeOrcaFailure(err, { bot: targetBot })
+            const logPath = this.writeErrorLog('dispatch', err, {
+              targetBot,
+              entryBot,
+              routingMode: cfg.routingMode,
+              fromUserId
+            })
+            this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
             await this.stopTypingNow(baseUrl, token, fromUserId)
             this.store.appendActivity({
               timestamp: Date.now(),
               direction: 'inbound',
               botName: targetBot,
-              snippet: `投递失败: ${String(err).slice(0, 60)}`,
+              snippet: `投递失败(${targetBot}): ${reason}`.slice(0, 160),
               status: 'error'
             })
             this.emit()
@@ -1110,7 +1368,7 @@ export class WeixinBridgeService {
               baseUrl,
               token,
               to: fromUserId,
-              text: `⚠️ 本地投递到 Orca (${targetBot}) 失败：${String(err)}`,
+              text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
               contextToken: msg.context_token,
               fetchFn: this.fetchFn
             }).catch(() => {})
@@ -1143,7 +1401,13 @@ export class WeixinBridgeService {
 
     while (!signal.aborted && this.running) {
       try {
-        const raw = this.runOrca(['orchestration', 'check', '--json', '--full'], { timeoutMs: 8_000 })
+        // Read every mailbox on this Orca: a plugin worker has no terminal identity, and the
+        // terminal used as sender may be gone by the time the bot answers. Replies are matched
+        // back to the request this bridge issued, so other agents' mail is ignored below.
+        const raw = this.runOrca(
+          ['orchestration', 'inbox', '--json', '--full', '--limit', '80'],
+          { timeoutMs: 10_000 }
+        )
         const parsed = JSON.parse(raw) as {
           result?: { messages?: Record<string, unknown>[]; delivery?: { messages?: Record<string, unknown>[] } }
           messages?: Record<string, unknown>[]
@@ -1165,20 +1429,24 @@ export class WeixinBridgeService {
           }
 
           const reqId = payloadObj?.requestId || String(m.thread_id || '')
-          const botFrom = payloadObj?.botAnswer?.from || ''
+          const rawFrom = String((m as { from_handle?: unknown }).from_handle || '')
+          const botFrom =
+            payloadObj?.botAnswer?.from || (rawFrom.startsWith('bot:') ? rawFrom.slice(4) : '')
           const bodyText = String(m.body || '').trim()
 
           if (!bodyText || bodyText === 'NO_REPLY') continue
           if (bodyText.includes('ended its turn without a reply')) continue
+
+          // Only relay answers to a question this bridge asked; inbox spans every mailbox.
+          const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
+          const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
+          if (!reqMeta || !answerLike) continue
 
           const delivered = this.store.getDeliveredReqs()
           if (reqId && delivered[reqId]) {
             this.pendingReqs.delete(reqId)
             continue
           }
-
-          const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
-          if (!payloadObj?.botAnswer && !reqMeta) continue
 
           const latestAccount = this.store.getAccount()
           const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId

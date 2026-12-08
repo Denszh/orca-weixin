@@ -85,7 +85,7 @@
         "title": "Auto-start Listener",
         "description": "Automatically start listening for WeChat messages when the plugin activates (requires an already bound account).",
         "type": "boolean",
-        "default": false
+        "default": true
       }
     ]
   },
